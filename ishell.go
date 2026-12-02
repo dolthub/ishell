@@ -63,8 +63,11 @@ type Shell struct {
 	isUninterpreted    bool
 	lineTerminator     string
 	specialTerminators []string
-	backSlashCmds      []string
-	quitKeywords       []string
+	backSlashCmds         []string
+	backslashCommandIndex func(input, line string) int
+	// pendingCommand holds a command that follows a statement on the same line.
+	pendingCommand string
+	quitKeywords   []string
 	contextValues
 	Actions
 }
@@ -78,6 +81,9 @@ type UninterpretedConfig struct {
 	SpecialTerminators []string
 	// Prefix strings for single line commands that don't require a terminator. Backslash commands must start with '\'
 	BackSlashCmds []string
+	// BackslashCommandIndex returns the index of the first backslash command in
+	// |line| given prior statement lines |input|, or -1 if none is found.
+	BackslashCommandIndex func(input, line string) int
 	// Quit keywords to exit the shell if discovered
 	QuitKeywords []string
 }
@@ -108,6 +114,7 @@ func NewUninterpreted(conf *UninterpretedConfig) *Shell {
 	shell.lineTerminator = conf.LineTerminator
 	shell.specialTerminators = conf.SpecialTerminators
 	shell.backSlashCmds = conf.BackSlashCmds
+	shell.backslashCommandIndex = conf.BackslashCommandIndex
 	shell.quitKeywords = conf.QuitKeywords
 
 	return shell
@@ -482,19 +489,44 @@ func (s *Shell) read() ([]string, error) {
 	return args, err
 }
 
+// readMultiLinesFunc reads lines until |f| returns false or an error occurs,
+// dispatching any backslash command reported by backslashCommandIndex.
 func (s *Shell) readMultiLinesFunc(f func(string) (keepReading bool)) (string, error) {
-	var lines bytes.Buffer
+	// strings.Builder.String does not copy, so each line can inspect it.
+	var lines strings.Builder
 	currentLine := 0
 	var err error
+	cmd := s.pendingCommand
+	s.pendingCommand = ""
 	for {
+		if cmd != "" {
+			if err := handleUninterpretedInput(s, cmd); err != nil {
+				s.Println("Error:", err)
+			}
+			cmd = ""
+			if !s.Active() || strings.TrimSpace(lines.String()) == "" {
+				lines.Reset()
+				break
+			}
+		}
 		if currentLine == 1 {
 			// from second line, enable next line prompt.
 			s.reader.setMultiMode(true)
 		}
 		var line string
 		line, err = s.readLine()
+		if err == nil && s.backslashCommandIndex != nil {
+			if i := s.backslashCommandIndex(lines.String(), line); i >= 0 {
+				cmd, line = line[i:], line[:i]
+			}
+		}
+		if cmd != "" && strings.TrimSpace(line) == "" {
+			continue
+		}
 		fmt.Fprint(&lines, line)
 		if !f(line) || err != nil {
+			// The statement ended before the command, so the command runs after it.
+			s.pendingCommand = cmd
 			break
 		}
 		fmt.Fprintln(&lines)

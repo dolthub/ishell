@@ -61,10 +61,11 @@ type Shell struct {
 	pager              string
 	pagerArgs          []string
 	isUninterpreted    bool
-	lineTerminator     string
-	specialTerminators []string
-	backSlashCmds      []string
-	quitKeywords       []string
+	lineTerminator      string
+	specialTerminators  []string
+	backSlashCmds       []string
+	anyBackslashCommand bool
+	quitKeywords        []string
 	contextValues
 	Actions
 }
@@ -78,6 +79,9 @@ type UninterpretedConfig struct {
 	SpecialTerminators []string
 	// Prefix strings for single line commands that don't require a terminator. Backslash commands must start with '\'
 	BackSlashCmds []string
+	// AnyBackslashCommand terminates input on any line starting with '\' when
+	// it is the first non-whitespace content of the query.
+	AnyBackslashCommand bool
 	// Quit keywords to exit the shell if discovered
 	QuitKeywords []string
 }
@@ -108,6 +112,7 @@ func NewUninterpreted(conf *UninterpretedConfig) *Shell {
 	shell.lineTerminator = conf.LineTerminator
 	shell.specialTerminators = conf.SpecialTerminators
 	shell.backSlashCmds = conf.BackSlashCmds
+	shell.anyBackslashCommand = conf.AnyBackslashCommand
 	shell.quitKeywords = conf.QuitKeywords
 
 	return shell
@@ -359,6 +364,7 @@ func (s *Shell) readLine() (line string, err error) {
 	return ls.line, ls.err
 }
 
+// readUninterpreted reads a single uninterpreted query or command from input.
 func (s *Shell) readUninterpreted() (string, error) {
 	s.rawArgs = nil
 	var lines string
@@ -366,7 +372,9 @@ func (s *Shell) readUninterpreted() (string, error) {
 
 	if s.lineTerminator != "" {
 		firstLine := true
+		hasContent := false
 		lines, err = s.readMultiLinesFunc(func(line string) (keepReading bool) {
+			trimmed := strings.TrimSpace(line)
 			if firstLine {
 				firstLine = false
 				if matches := delimiterRegex.FindStringSubmatch(line); len(matches) == 2 {
@@ -377,22 +385,28 @@ func (s *Shell) readUninterpreted() (string, error) {
 					return false
 				}
 				for _, keyword := range s.quitKeywords {
-					if strings.TrimSpace(line) == keyword {
+					if trimmed == keyword {
 						return false
 					}
 				}
 			}
-			
-			if strings.HasSuffix(strings.TrimSpace(line), s.lineTerminator) {
+			if !hasContent && trimmed != "" {
+				hasContent = true
+				if s.anyBackslashCommand && strings.HasPrefix(trimmed, "\\") {
+					return false
+				}
+			}
+
+			if strings.HasSuffix(trimmed, s.lineTerminator) {
 				return false
 			}
 			for _, sc := range s.specialTerminators {
-				if strings.HasSuffix(strings.TrimSpace(line), sc) {
+				if strings.HasSuffix(trimmed, sc) {
 					return false
 				}
 			}
 			for _, sc := range s.backSlashCmds {
-				if strings.HasPrefix(strings.TrimSpace(line), sc) {
+				if strings.HasPrefix(trimmed, sc) {
 					return false
 				}
 			}

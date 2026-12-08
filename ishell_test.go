@@ -11,6 +11,8 @@ import (
 
 func TestAnyBackslashCommand(t *testing.T) {
 	// https://github.com/dolthub/dolt/issues/12065
+	// Each input is a stream of lines fed to stdin across one or more prompts;
+	// expected lists the separate entries dispatched to the Uninterpreted handler.
 	tests := []struct {
 		name     string
 		input    string

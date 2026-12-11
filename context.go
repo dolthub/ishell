@@ -12,6 +12,14 @@ type Context struct {
 	// RawArgs is unprocessed command arguments.
 	RawArgs []string
 
+	// Statements holds the statements and line commands of an uninterpreted shell's command, in order. A statement
+	// discarded by the cancel terminator is left out.
+	Statements []Statement
+
+	// Terminator is the terminator that ended the last statement of an uninterpreted shell's command, or the cancel
+	// terminator if a cancellation came last.
+	Terminator string
+
 	// Cmd is the currently executing command. This is empty for NotFound and Interrupt.
 	Cmd Cmd
 

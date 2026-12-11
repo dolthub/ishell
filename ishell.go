@@ -57,14 +57,15 @@ type Shell struct {
 	historyFile        string
 	autoHelp           bool
 	rawArgs            []string
+	statements         []Statement
+	terminator         string
+	stmtScanner        *StatementScanner
 	progressBar        ProgressBar
 	pager              string
 	pagerArgs          []string
 	isUninterpreted    bool
 	lineTerminator      string
 	specialTerminators  []string
-	backSlashCmds       []string
-	anyBackslashCommand bool
 	quitKeywords        []string
 	contextValues
 	Actions
@@ -73,14 +74,17 @@ type Shell struct {
 // UninterpretedConfig configures an uninterpreted shell. See NewUninterpreted().
 type UninterpretedConfig struct {
 	ReadlineConfig *readline.Config
-	// The line terminator to use
+	// LineTerminator ends a statement. When set, input is split into statements by a StatementScanner, which
+	// honors quotes and comments, and handed to the Uninterpreted handler in Context.Statements. A
+	// DELIMITER command changes it.
 	LineTerminator string
 	// Terminators which can be used instead of the line terminator.
 	SpecialTerminators []string
+	// CancelTerminator discards the statement being entered, e.g. \c.
+	CancelTerminator string
 	// Prefix strings for single line commands that don't require a terminator. Backslash commands must start with '\'
 	BackSlashCmds []string
-	// AnyBackslashCommand terminates input on any line starting with '\' when
-	// it is the first non-whitespace content of the query.
+	// AnyBackslashCommand makes any statement that starts with '\' a single line command.
 	AnyBackslashCommand bool
 	// Quit keywords to exit the shell if discovered
 	QuitKeywords []string
@@ -111,9 +115,21 @@ func NewUninterpreted(conf *UninterpretedConfig) *Shell {
 	shell.isUninterpreted = true
 	shell.lineTerminator = conf.LineTerminator
 	shell.specialTerminators = conf.SpecialTerminators
-	shell.backSlashCmds = conf.BackSlashCmds
-	shell.anyBackslashCommand = conf.AnyBackslashCommand
 	shell.quitKeywords = conf.QuitKeywords
+
+	if conf.LineTerminator != "" {
+		var prefixes []string
+		if conf.AnyBackslashCommand {
+			prefixes = append(prefixes, "\\")
+		}
+		prefixes = append(prefixes, conf.BackSlashCmds...)
+		shell.stmtScanner = NewStatementScanner(ScannerConfig{
+			Delimiter:          conf.LineTerminator,
+			SpecialTerminators: conf.SpecialTerminators,
+			CancelTerminator:   conf.CancelTerminator,
+			CommandPrefixes:    prefixes,
+		})
+	}
 
 	return shell
 }
@@ -367,53 +383,13 @@ func (s *Shell) readLine() (line string, err error) {
 // readUninterpreted reads a single uninterpreted query or command from input.
 func (s *Shell) readUninterpreted() (string, error) {
 	s.rawArgs = nil
+	s.statements = nil
+	s.terminator = ""
 	var lines string
 	var err error
 
-	if s.lineTerminator != "" {
-		firstLine := true
-		hasContent := false
-		lines, err = s.readMultiLinesFunc(func(line string) (keepReading bool) {
-			trimmed := strings.TrimSpace(line)
-			if firstLine {
-				firstLine = false
-				if matches := delimiterRegex.FindStringSubmatch(line); len(matches) == 2 {
-					s.lineTerminator = matches[1]
-					return false
-				}
-				if strings.HasPrefix(line, "--") {
-					return false
-				}
-				for _, keyword := range s.quitKeywords {
-					if trimmed == keyword {
-						return false
-					}
-				}
-			}
-			if !hasContent && trimmed != "" {
-				hasContent = true
-				if s.anyBackslashCommand && strings.HasPrefix(trimmed, "\\") {
-					return false
-				}
-			}
-
-			if strings.HasSuffix(trimmed, s.lineTerminator) {
-				return false
-			}
-			for _, sc := range s.specialTerminators {
-				if strings.HasSuffix(trimmed, sc) {
-					return false
-				}
-			}
-			for _, sc := range s.backSlashCmds {
-				if strings.HasPrefix(trimmed, sc) {
-					return false
-				}
-			}
-
-			return true
-		})
-
+	if s.stmtScanner != nil {
+		lines, err = s.readStatements()
 		if err != nil {
 			return "", err
 		}
@@ -449,6 +425,58 @@ func (s *Shell) readUninterpreted() (string, error) {
 
 	s.rawArgs = []string{lines}
 	return lines, nil
+}
+
+// readStatements reads lines until they end at least one statement, line command, cancellation or DELIMITER command
+// and leave no statement unfinished, mysql client style. Lines holding only whitespace and comments are read at the
+// primary prompt and kept for the command that follows. It returns the lines read, and stores the statements and the
+// last terminator for the command's Context. An error, such as an interrupt or the end of input, discards the lines.
+func (s *Shell) readStatements() (string, error) {
+	defer s.reader.setMultiMode(false)
+	var lines []string
+	ended := false
+	for {
+		pending := s.stmtScanner.Pending()
+		s.reader.setMultiMode(pending)
+		line, err := s.readLine()
+		if err != nil {
+			s.stmtScanner.Reset()
+			s.statements, s.terminator = nil, ""
+			return "", err
+		}
+		if !pending && s.isQuitKeyword(line) {
+			return line, nil
+		}
+		lines = append(lines, line)
+
+		err = s.stmtScanner.Feed([]byte(line + "\n"))
+		s.lineTerminator = s.stmtScanner.Delimiter()
+		if err != nil {
+			s.stmtScanner.Reset()
+			s.statements, s.terminator = nil, ""
+			return "", err
+		}
+		for st, ok := s.stmtScanner.Next(); ok; st, ok = s.stmtScanner.Next() {
+			s.statements = append(s.statements, st)
+		}
+		if terminator, ok := s.stmtScanner.TakeEnding(); ok {
+			ended = true
+			s.terminator = terminator
+		}
+		if ended && !s.stmtScanner.Pending() {
+			return strings.Join(lines, "\n"), nil
+		}
+	}
+}
+
+func (s *Shell) isQuitKeyword(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	for _, keyword := range s.quitKeywords {
+		if trimmed == keyword {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Shell) read() ([]string, error) {
@@ -839,6 +867,8 @@ func newContext(s *Shell, cmd *Cmd, args []string) *Context {
 		progressBar: copyShellProgressBar(s),
 		Args:        args,
 		RawArgs:     s.rawArgs,
+		Statements:  s.statements,
+		Terminator:  s.terminator,
 		Cmd:         *cmd,
 		contextValues: func() contextValues {
 			values := contextValues{}

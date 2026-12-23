@@ -429,8 +429,9 @@ func (s *Shell) readUninterpreted() (string, error) {
 
 // readStatements reads lines until they end at least one statement, line command, cancellation or DELIMITER command
 // and leave no statement unfinished, mysql client style. Lines holding only whitespace and comments are read at the
-// primary prompt and kept for the command that follows. It returns the lines read, and stores the statements and the
-// last terminator for the command's Context. An error, such as an interrupt or the end of input, discards the lines.
+// primary prompt, and comment lines are dropped so they don't hide a quit keyword or join the next command's text.
+// It returns the lines read, and stores the statements and the last terminator for the command's Context. An error,
+// such as an interrupt or the end of input, discards the lines.
 func (s *Shell) readStatements() (string, error) {
 	defer s.reader.setMultiMode(false)
 	var lines []string
@@ -465,6 +466,9 @@ func (s *Shell) readStatements() (string, error) {
 		}
 		if ended && !s.stmtScanner.Pending() {
 			return strings.Join(lines, "\n"), nil
+		}
+		if !ended && !s.stmtScanner.Pending() && strings.TrimSpace(line) != "" {
+			lines = lines[:len(lines)-1]
 		}
 	}
 }

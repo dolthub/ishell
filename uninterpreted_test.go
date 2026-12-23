@@ -194,11 +194,16 @@ func TestUninterpretedStatements(t *testing.T) {
 			},
 		},
 		{
-			name:  "comment lines stay with the next command",
-			input: "-- a comment\nselect 1;\n",
+			name:  "comment lines are dropped",
+			input: "-- a comment\n# another\n/* a third */\nselect 1;\n",
 			expected: []shellEvent{
-				command("-- a comment\nselect 1;", ";", "select 1"),
+				command("select 1;", ";", "select 1"),
 			},
+		},
+		{
+			name:  "quit keyword after a comment line",
+			input: "-- bye\nexit;\nselect 1;\n",
+			quits: true,
 		},
 		{
 			name:  "backslash command after a blank line",
